@@ -635,7 +635,8 @@ function Release-VerifiedLauncherLock {
 
 function Stop-VerifiedWorkBuddyProcesses {
   param([Parameter(Mandatory = $true)][string]$ProcessName)
-  if ($ProcessName -notmatch '^(?i:WorkBuddy|WorkBuddyAI)\.exe$') {
+  # WorkBuddy 5.12+ 版本化安装的真实主进程镜像是 WorkBuddy-app.exe。
+  if ($ProcessName -notmatch '^(?i:WorkBuddy|WorkBuddyAI)(?:-app)?\.exe$') {
     throw "不允许的 WorkBuddy profile 进程名: $ProcessName"
   }
   $rows = @(Get-CimInstance Win32_Process -Filter ("Name = '{0}'" -f $ProcessName) -ErrorAction Stop)

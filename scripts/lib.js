@@ -135,12 +135,56 @@ function wdCompatWindowsExeCandidates(options = {}) {
   const localAppData = String(options.localAppData || process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'));
   const profileId = String(options.profileId || process.env.WBSWITCH_PROFILE || 'workbuddy-cn').trim().toLowerCase();
   const configured = String(options.configured || '').trim();
+  const fileSystem = options.fs || fs;
   const candidates = [];
+
+  // WorkBuddy 5.12 起改为版本化安装：安装根目录的 WorkBuddy.exe 只是激活/更新
+  // 启动器壳，不会以 ELECTRON_RUN_AS_NODE 执行本脚本（实测 stdout 为空、exit=0）。
+  // 真正的 Electron 主程序在 <安装根目录>/versions/<ver>/WorkBuddy-app.exe，
+  // 只有它能提供 electron_browser_workbuddy_storage 绑定。
+  const versionedExes = (installRoot) => {
+    if (!installRoot) return [];
+    const versionsDir = pathApi.join(installRoot, 'versions');
+    let entries = [];
+    try { entries = fileSystem.readdirSync(versionsDir, { withFileTypes: true }); } catch (_) { return []; }
+    const versions = entries
+      .filter((entry) => entry.isDirectory() && /^\d+(?:\.\d+)+$/.test(entry.name))
+      .map((entry) => entry.name)
+      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+    const found = [];
+    for (const version of versions) {
+      for (const name of ['WorkBuddy-app.exe', 'WorkBuddyAI-app.exe']) {
+        const exe = pathApi.join(versionsDir, version, name);
+        try { if (fileSystem.statSync(exe).isFile()) found.push(exe); } catch (_) {}
+      }
+    }
+    return found;
+  };
+  const isLauncherStub = (exe) => {
+    const base = pathApi.basename(String(exe || '')).toLowerCase();
+    return base === 'workbuddy.exe' || base === 'workbuddyai.exe';
+  };
+
+  // 1) 已配置安装目录（安装盘可自定义，不能只依赖 %ProgramFiles%）下的版本化主程序
+  if (configured && (profileId === 'workbuddy-cn' || profileId === 'workbuddy-ai')) {
+    candidates.push(...versionedExes(pathApi.dirname(configured)));
+  }
+  // 2) 常见安装根目录下的版本化主程序
+  const installRoots = [
+    pathApi.join(localAppData, 'Programs', 'WorkBuddy'),
+    pathApi.join(localAppData, 'Programs', 'WorkBuddy AI'),
+    pathApi.join(localAppData, 'Programs', 'WorkBuddyAI'),
+    pathApi.join(String(options.programFiles || process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files'), 'WorkBuddy'),
+    pathApi.join(String(options.programFiles || process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files'), 'WorkBuddy AI'),
+  ];
+  for (const root of installRoots) candidates.push(...versionedExes(root));
+
   // CodeBuddy cannot expose WorkBuddy's storage binding. Keep both official
   // WorkBuddy binaries available as key providers when importing their
   // encrypted account backups into a CodeBuddy profile.
-  if (profileId === 'workbuddy-cn' || profileId === 'workbuddy-ai') {
-    if (configured) candidates.push(configured);
+  if (configured && (profileId === 'workbuddy-cn' || profileId === 'workbuddy-ai')) {
+    // 版本化布局下壳程序无法派生密钥，只有找不到真正主程序时才回退到它（旧布局）。
+    if (!candidates.length || !isLauncherStub(configured)) candidates.push(configured);
   }
   candidates.push(
     pathApi.join(localAppData, 'Programs', 'WorkBuddy', 'WorkBuddy.exe'),
@@ -172,6 +216,25 @@ function wdCompatExeCandidates() {
   return ['/opt/WorkBuddy/workbuddy', '/opt/WorkBuddy/workbuddy-ai'];
 }
 
+// 运行中客户端的可执行文件路径（仅 Windows，只读）。取钥的最后兜底：
+// 安装目录被自定义或目标配置滞后于官方安装时，运行进程路径最可信。
+function wdCompatRunningExeCandidates() {
+  if (!IS_WIN) return [];
+  try {
+    const script = "$n=@('WorkBuddy-app.exe','WorkBuddy.exe','WorkBuddyAI-app.exe','WorkBuddyAI.exe'); " +
+      'Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ' +
+      "Where-Object { $n -contains $_.Name -and $_.ExecutablePath } | " +
+      'Select-Object -ExpandProperty ExecutablePath -Unique';
+    const r = require('child_process').spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8', timeout: 8000, windowsHide: true,
+    });
+    if (r.error || r.status !== 0) return [];
+    return String(r.stdout || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  } catch (_) {
+    return [];
+  }
+}
+
 function wdCompatStaticKey() {
   if (WD_COMPAT.key) return WD_COMPAT.key;
   if (WD_COMPAT.keyFailAt && Date.now() - WD_COMPAT.keyFailAt < WD_COMPAT_KEY_RETRY_MS) {
@@ -180,6 +243,22 @@ function wdCompatStaticKey() {
   let lastErr = '未找到 WorkBuddy 可执行文件';
   for (const exe of wdCompatExeCandidates()) {
     if (!fs.existsSync(exe)) continue;
+    const r = require('child_process').spawnSync(exe, [__filename, '--wd-compat-print-key'], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      timeout: 15000, encoding: 'utf8',
+    });
+    const m = r.stdout && r.stdout.match(/WD_COMPAT_KEY ([A-Za-z0-9+/=]+)/);
+    if (m) {
+      WD_COMPAT.key = Buffer.from(m[1], 'base64');
+      WD_COMPAT.keyFailAt = 0;
+      WD_COMPAT.keyFailReason = '';
+      return WD_COMPAT.key;
+    }
+    lastErr = (r.stderr && String(r.stderr).trim().slice(0, 120)) || `exit=${r.status}`;
+  }
+  // 最后兜底：直接取「正在运行」的客户端可执行文件。安装目录被用户改到非常规
+  // 位置、或目标配置与实际安装不一致时，运行进程路径仍是唯一可信事实来源。
+  for (const exe of wdCompatRunningExeCandidates()) {
     const r = require('child_process').spawnSync(exe, [__filename, '--wd-compat-print-key'], {
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
       timeout: 15000, encoding: 'utf8',

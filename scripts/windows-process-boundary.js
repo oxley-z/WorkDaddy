@@ -4,11 +4,59 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
+// WorkBuddy 5.12 起改为版本化安装：安装根目录的 WorkBuddy.exe 退化为激活/更新
+// 启动器壳，真正承载主进程与 electron_browser_workbuddy_storage 绑定的是
+// versions/<ver>/WorkBuddy-app.exe。进程身份校验必须接受这个新镜像名。
 const ALLOWED_WORKBUDDY_PROCESS_NAMES = new Set([
   'workbuddy.exe',
+  'workbuddy-app.exe',
   'workbuddyai.exe',
+  'workbuddyai-app.exe',
   'codebuddy.exe',
 ]);
+
+// 启动器壳 → 同安装目录下最新版本的真正可执行文件。
+// 传入已是 *-app.exe 的路径时原样返回；找不到 versions 布局时返回 null，
+// 调用方继续沿用旧布局（安装根目录即 Electron 主程序）。
+function versionedWorkBuddyBinary(binary, options = {}) {
+  const fileSystem = options.fs || fs;
+  const pathApi = options.path || path.win32;
+  const input = String(binary || '').trim();
+  if (!input) return null;
+  const base = pathApi.basename(input);
+  if (!/^[^\\/:*?"<>|\0]+\.exe$/i.test(base)) return null;
+  const stem = base.replace(/\.exe$/i, '');
+  if (/-app$/i.test(stem)) {
+    try { return fileSystem.statSync(input).isFile() ? input : null; } catch (_) { return null; }
+  }
+  const versionsDir = pathApi.join(pathApi.dirname(input), 'versions');
+  let entries = [];
+  try { entries = fileSystem.readdirSync(versionsDir, { withFileTypes: true }); } catch (_) { return null; }
+  const versions = entries
+    .filter((entry) => entry.isDirectory() && /^\d+(?:\.\d+)+$/.test(entry.name))
+    .map((entry) => entry.name)
+    .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+  for (const version of versions) {
+    const candidate = pathApi.join(versionsDir, version, `${stem}-app.exe`);
+    try { if (fileSystem.statSync(candidate).isFile()) return candidate; } catch (_) {}
+  }
+  return null;
+}
+
+// 判断两个可执行路径是否属于同一套安装：既包括旧布局（同目录），
+// 也包括新布局（一个在安装根目录，另一个在其 versions/<ver>/ 子目录）。
+function sameWindowsInstall(left, right) {
+  if (!left || !right) return false;
+  if (sameWindowsPath(left, right)) return true;
+  const normalize = (value) => path.win32.resolve(String(value)).replace(/\\+$/, '').toLowerCase();
+  const rightDir = normalize(path.win32.dirname(String(right)));
+  const leftDir = normalize(path.win32.dirname(String(left)));
+  if (leftDir === rightDir) return true;
+  const under = (child, parent) => child === parent || child.startsWith(parent + '\\');
+  // 版本化布局：安装根目录 + versions\<ver>，两侧任一方向成立即可。
+  return under(rightDir, path.win32.join(leftDir, 'versions')) ||
+    under(leftDir, path.win32.join(rightDir, 'versions'));
+}
 
 function detectWindowsPrivilege(run = spawnSync) {
   const command = "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
@@ -408,4 +456,6 @@ module.exports = {
   selectPreferredDiscoveredBinary,
   selectUniqueDiscoveredBinary,
   selectVerifiedProcessPids,
+  sameWindowsInstall,
+  versionedWorkBuddyBinary,
 };

@@ -2,12 +2,17 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { versionedWorkBuddyBinary } = require('./windows-process-boundary.js');
 
 // Only sample metadata of the selected installation; never read application or
 // account contents, search other installations, or infer updates from age alone.
 function readWorkBuddyInstallation(binary) {
-  const root = path.dirname(binary);
-  const files = [binary, path.join(root, 'resources', 'app.asar'),
+  // WorkBuddy 5.12+ 版本化安装：resources/ 位于 versions/<ver>/ 下，安装根目录
+  // 只剩激活壳。必须按真正的主程序定位，否则 ready 恒为 false，更新后的稳定等待
+  // 会一直超时并误报「安装文件仍在变化」。
+  const target = versionedWorkBuddyBinary(binary) || binary;
+  const root = path.dirname(target);
+  const files = [target, path.join(root, 'resources', 'app.asar'),
     path.join(root, 'resources', 'app', 'package.json'), path.join(root, 'chrome_elf.dll'),
     path.join(root, 'icudtl.dat')];
   const stamps = files.map(file => {

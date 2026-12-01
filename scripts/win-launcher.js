@@ -36,6 +36,8 @@ const {
   sameWindowsPath,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
+  sameWindowsInstall,
+  versionedWorkBuddyBinary,
 } = require('./windows-process-boundary.js');
 let WINDOWS_PRIVILEGE = 'standard';
 if (process.platform === 'win32') {
@@ -105,8 +107,16 @@ const INJECT_RETRY_DELAY_MS = 1000;
 // 每个 profile 只查询自己的主程序镜像；其他 CodeBuddy/WorkBuddy profile 不参与退出判定。
 const PROFILE_BINARY_NAME_LIST = PROFILE.binaryNames || (PROFILE.id === 'workbuddy-ai' ? ['workbuddyai.exe'] :
   PROFILE.id === 'workbuddy-cn' ? ['workbuddy.exe'] : ['codebuddy.exe']);
-const PROFILE_PROCESS_NAMES = new Set(PROFILE_BINARY_NAME_LIST.map((name) => String(name).toLowerCase()));
-const PROFILE_BINARY_NAMES = new Set(PROFILE_BINARY_NAME_LIST.map((name) => String(name).toLowerCase()));
+// WorkBuddy 5.12+ 版本化安装：安装根目录的 WorkBuddy.exe 只是激活/更新启动器，
+// 真正的主进程镜像是 versions/<ver>/WorkBuddy-app.exe，两者都要纳入进程判定。
+// 只登记当前 profile 自己的镜像名，避免把另一版本（CN/AI）的进程卷入退出判定。
+const WORKBUDDY_VERSIONED_NAMES = [PROFILE.id === 'workbuddy-ai' ? 'workbuddyai-app.exe' : 'workbuddy-app.exe'];
+const PROFILE_PROCESS_NAMES = new Set((PROFILE.kind === 'workbuddy'
+  ? [...PROFILE_BINARY_NAME_LIST, ...WORKBUDDY_VERSIONED_NAMES]
+  : PROFILE_BINARY_NAME_LIST).map((name) => String(name).toLowerCase()));
+const PROFILE_BINARY_NAMES = new Set((PROFILE.kind === 'workbuddy'
+  ? [...PROFILE_BINARY_NAME_LIST, ...WORKBUDDY_VERSIONED_NAMES]
+  : PROFILE_BINARY_NAME_LIST).map((name) => String(name).toLowerCase()));
 
 function log(...args) {
   const line = `[launcher] ${new Date().toISOString()} [client=${PROFILE.name}] [profile=${PROFILE.id}] ${args.join(' ')}\n`;
@@ -463,8 +473,11 @@ function workBuddyProcesses(binary = null) {
   // not the user-facing app and must not block a cold launch or be terminated.
   const processes = getWorkBuddyProcesses().filter((process) => !isPrewarmProcess(process));
   if (!binary) return processes;
+  // 5.12+ 版本化安装：把启动器壳归一到真正的主程序，否则「同目录」校验恒为 0，
+  // 会把「客户端正在运行」误判为「未运行」，导致重复拉起或退出判定失效。
+  const expectedBinary = versionedWorkBuddyBinary(binary) || binary;
   const verified = filterVerifiedWindowsProcesses(
-    binary, processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
+    expectedBinary, processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
   );
   if (processes.length !== verified.length) {
     throw new Error('存在当前 profile 进程，但没有进程属于已验证安装目录，请先手动退出后重试');

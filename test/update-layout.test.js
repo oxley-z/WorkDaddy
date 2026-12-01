@@ -119,7 +119,8 @@ test('Windows updater stops the verified WorkBuddy process before replacing its 
   const update = read('apply-update.ps1');
   const boundary = read('windows-process-boundary.ps1');
   assert.match(boundary, /function Stop-VerifiedWorkBuddyProcesses/);
-  assert.match(boundary, /WorkBuddyAI\)\\\.exe/);
+  // 5.12+ 版本化安装的主进程镜像是 WorkBuddy-app.exe，必须同样放行。
+  assert.match(boundary, /WorkBuddyAI\)\(\?:-app\)\?\\\.exe/);
   assert.match(boundary, /多个 WorkBuddy 安装正在运行/);
   assert.match(update, /function Stop-WorkBuddyForUpdate/);
   assert.ok(update.indexOf('Stop-WorkBuddyForUpdate') < update.indexOf('Move-Item -LiteralPath $AppDir'), 'update must stop WorkBuddy before moving the app directory');

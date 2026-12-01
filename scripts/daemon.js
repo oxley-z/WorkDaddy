@@ -58,6 +58,8 @@ const {
   sameWindowsPath,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
+  sameWindowsInstall,
+  versionedWorkBuddyBinary,
 } = require('./windows-process-boundary.js');
 const DAEMON_PRIVILEGE = process.platform === 'win32'
   ? (process.env.WBSWITCH_NATIVE_LAUNCHER === '1'
@@ -3026,10 +3028,17 @@ const WORKBUDDY_APP_NAME = IS_WIN
 // Windows：解析 WorkBuddy 可执行文件真实路径（安装盘可自定义，必须动态查）
 // 优先级：WBSWITCH_WORKBUDDY_BIN > 运行进程 Path > 注册表卸载项 > 常见路径
 let wbBinaryCache = null;
+let wbProcessBinaryCache = null;
 const PROFILE_BINARY_NAMES = new Set((
   PROFILE.binaryNames || (PROFILE.id === 'workbuddy-ai' ? ['workbuddyai.exe'] :
     PROFILE.id === 'workbuddy-cn' ? ['workbuddy.exe'] : ['codebuddy.exe'])
 ).map((name) => String(name).toLowerCase()));
+// WorkBuddy 5.12+ 版本化安装：真正的主进程镜像是 WorkBuddy-app.exe
+// （位于 versions/<ver>/ 下），安装根目录的 WorkBuddy.exe 只是启动器壳。
+// 只登记当前 profile 自己的镜像名，避免把另一版本（AI/CN）的进程卷入退出判定。
+if (PROFILE.kind === 'workbuddy') {
+  PROFILE_BINARY_NAMES.add(PROFILE.id === 'workbuddy-ai' ? 'workbuddyai-app.exe' : 'workbuddy-app.exe');
+}
 
 function queryWindowsWorkBuddyProcesses() {
   const names = [...PROFILE_BINARY_NAMES].map((name) => `\"${name}\"`).join(',');
@@ -3073,14 +3082,16 @@ function resolveWorkBuddyBinary() {
     throw new Error('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序；登录信息未修改');
   }
   if (envBin) {
-    if (runningBin && !sameWindowsPath(runningBin, envBin)) {
+    if (runningBin && !sameWindowsInstall(runningBin, envBin)) {
       throw new Error('检测到当前 profile 正从另一安装目录运行，登录信息未修改');
     }
     return (wbBinaryCache = envBin);
   }
   if (configuredBin) {
+    // 版本化布局下运行进程在 <安装根目录>\versions\<ver>\，与配置的启动器壳
+    // 不同目录但同属一套安装；必须按「同安装根」判等，否则会误报跨安装冲突。
     const sameConfiguredInstall = runningBin && PROFILE_BINARY_NAMES.has(path.win32.basename(runningBin).toLowerCase()) &&
-      sameWindowsPath(path.win32.dirname(runningBin), path.win32.dirname(configuredBin));
+      sameWindowsInstall(runningBin, configuredBin);
     if (runningBin && !sameConfiguredInstall) {
       throw new Error('检测到当前 profile 正从另一安装目录运行，登录信息未修改');
     }
@@ -3212,9 +3223,12 @@ async function restoreWorkBuddyWindow(pid) {
 
 function verifiedWindowsWorkBuddyProcesses(binary) {
   if (!binary) throw new Error('未找到 WorkBuddy 可执行文件，无法验证运行中的进程');
+  // 5.12+ 版本化安装：无论调用方传入启动器壳还是旧布局主程序，都归一到真正
+  // 承载主进程的二进制，否则「同目录」校验必然匹配到 0 个进程。
+  const expectedBinary = versionedWorkBuddyBinary(binary) || binary;
   const processes = queryWindowsWorkBuddyProcesses();
   const verified = filterVerifiedWindowsProcesses(
-    binary, processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
+    expectedBinary, processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
   );
   if (processes.length !== verified.length) {
     throw new Error('存在当前 profile 进程，但没有进程属于已验证安装目录；登录信息未修改');
