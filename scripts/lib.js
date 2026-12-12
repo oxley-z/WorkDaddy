@@ -373,14 +373,13 @@ function isLegacyDataDir(dataDir) {
   return !!LEGACY_DATA_DIR && samePath(dataDir, LEGACY_DATA_DIR);
 }
 
-// 登录凭据文件：<扩展数据根>/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info
-//   macOS: ~/Library/Application Support/...   Windows: %LOCALAPPDATA%\...   Linux: ~/.local/share/...
+// 登录凭据文件：5.13+ 位于 <共享数据根>/auth/workbuddy-desktop.info（默认 ~/.workbuddy/auth），
+// 5.12 及更早位于 <扩展数据根>/CodeBuddyExtension/Data/Public/auth/。由 platform 统一解析。
 // 正常路径已由 profile 给出；此处的兜底仅在 profile 未提供 authFile 时使用。
 const ACTIVE_PROFILE = getProfile();
 const AUTH_FILE = process.env.WBSWITCH_AUTH_FILE !== undefined
   ? process.env.WBSWITCH_AUTH_FILE
-  : (ACTIVE_PROFILE.authFile === null ? null : (ACTIVE_PROFILE.authFile || path.join(
-      plat.extensionAuth,
+  : (ACTIVE_PROFILE.authFile === null ? null : (ACTIVE_PROFILE.authFile || plat.workbuddyAuthFile(
       'workbuddy-desktop.info'
     )));
 
@@ -1029,6 +1028,53 @@ function dedupeAutoCopySessionRows(rows, lineagesByUid, branchesByUid = {}) {
     seen.add(key);
     return true;
   });
+}
+
+// One account exposes at most one sidebar entry per lineage. A lineage can
+// legitimately hold more than one physical session for the same account (copies
+// of the same conversation produced while the sync still treated sidecar drift
+// as a fork), and they all carry the same title and workspace, so the sidebar
+// looked like the same work existed twice. Keep the most recently active copy
+// visible and report the remaining ids as redundant. Nothing is deleted here;
+// the session manager still lists every physical row.
+function lineageRedundantSessionIds(rows, lineagesByUid) {
+  if (!Array.isArray(rows) || !lineagesByUid) return [];
+  const lineageOf = (row) => {
+    const uid = String(row && row.user_id || '').trim();
+    const id = String(row && row.id || '').trim();
+    if (!uid || !id) return '';
+    return String((lineagesByUid[uid] && lineagesByUid[uid][id]) || '');
+  };
+  const activityOf = (row) => Number(
+    (row && (row.last_activity_at ?? row.updated_at ?? row.created_at)) || 0);
+  const titled = (row) => String(
+    (row && (row.custom_title || row.title)) || '').trim() ? 1 : 0;
+  const ordered = rows.slice().sort((a, b) => {
+    // 优先保留有标题的副本：无标题副本是复制过程中丢了标题的那一份，
+    // 让它在侧边栏可见会显示成“未命名会话”。
+    const titleDelta = titled(b) - titled(a);
+    if (titleDelta) return titleDelta;
+    const delta = activityOf(b) - activityOf(a);
+    if (delta) return delta;
+    const updatedDelta = Number((b && b.updated_at) || 0) - Number((a && a.updated_at) || 0);
+    if (updatedDelta) return updatedDelta;
+    return String(a && a.id || '') < String(b && b.id || '') ? -1 : 1;
+  });
+  const visible = new Set();
+  for (const row of ordered) {
+    const lineageId = lineageOf(row);
+    if (!lineageId) continue;
+    const key = String(row.user_id || '').trim() + '::' + lineageId;
+    if (visible.has(key)) continue;
+    visible.add(key);
+    row.__lineageVisible = key;
+  }
+  const redundant = [];
+  for (const row of rows) {
+    if (lineageOf(row) && !row.__lineageVisible) redundant.push(String(row.id));
+  }
+  for (const row of rows) if (row) delete row.__lineageVisible;
+  return redundant;
 }
 
 function setAutoCopyAllSessions(dataDir, enabled) {
@@ -2201,6 +2247,7 @@ module.exports = {
   canonicalWorkspace,
   getAutoCopyRules,
   dedupeAutoCopySessionRows,
+  lineageRedundantSessionIds,
   setAutoCopyRule,
   setAutoCopyAllSessions,
   isAutoCopySessionSelected,

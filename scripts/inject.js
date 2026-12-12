@@ -246,7 +246,19 @@ function createSidebarGroups(options) {
   var BACKUP_KEY = 'wbs-sidebar-groups-v1:corrupt';
   var ALL = '__all__';
   var UNASSIGNED = '__unassigned__';
-  var state = { groups: [], selected: ALL, cwdById: null, spacePath: {}, workspaces: [], sessionTitles: [], ready: false, mapsFailed: false };
+  var state = { groups: [], selected: ALL, cwdById: null, spacePath: {}, workspaces: [], sessionTitles: [], ready: false, mapsFailed: false, duplicateSet: null };
+  // 支持性诊断：只暴露计数与就绪状态，不含目录、标题或凭据。
+  function publishDiag() {
+    try {
+      window.__wbsSidebarGroupsDiag = {
+        ready: state.ready,
+        mapsFailed: state.mapsFailed,
+        duplicates: state.duplicateSet ? state.duplicateSet.size : 0,
+        groups: state.groups.length,
+        updatedAt: Date.now(),
+      };
+    } catch (_) {}
+  }
   var barEl = null;
   var indexedList = null;
   var indexedHtml = null;
@@ -420,6 +432,16 @@ function createSidebarGroups(options) {
     }
   }
 
+  // 同一账号同一 lineage 的历史重复副本只保留最近活跃的一条可见。
+  // 只隐藏卡片，不动数据：会话管理弹窗里仍能看到并处理全部物理会话。
+  function hideDuplicateSessions(root) {
+    var dupes = state.duplicateSet;
+    if (!dupes || !dupes.size || !root) return;
+    Array.prototype.forEach.call(root.querySelectorAll('.conversation-item[data-conversation-id]'), function (card) {
+      if (dupes.has(card.getAttribute('data-conversation-id'))) setHidden(card, true);
+    });
+  }
+
   function apply() {
     if (disposed) return;
     var content = contentEl();
@@ -428,6 +450,7 @@ function createSidebarGroups(options) {
     if (selection.mode === 'all' || !state.ready) {
       renderIndexed([]);
       clearHidden();
+      hideDuplicateSessions(content);
       return;
     }
     // 只收窄「分组」区：「最近」是按时间排的跨目录列表，跟着分组一起清空会让人找不到刚做的任务
@@ -467,6 +490,7 @@ function createSidebarGroups(options) {
         el.removeAttribute('data-wbs-sg-hidden');
       }
     });
+    hideDuplicateSessions(content);
   }
 
   function schedule() {
@@ -517,17 +541,26 @@ function createSidebarGroups(options) {
       });
       if (disposed) return;
       state.cwdById = cwd; state.spacePath = spaces; state.workspaces = workspaces; state.ready = true; state.mapsFailed = false;
+      // 同一账号、同一 lineage 的历史重复副本：只让最近活跃的一条在侧边栏可见。
+      // 这些副本由旧版“附属文件漂移当成内容分叉”的复制逻辑产生，标题与目录相同，
+      // 表现为同一份工作出现两次。这里只做显示过滤，不删除任何会话数据。
+      state.duplicateSet = Array.isArray(data.duplicateSessionIds) && data.duplicateSessionIds.length
+        ? new Set(data.duplicateSessionIds.map(String))
+        : null;
       state.sessionTitles = Array.isArray(data.sessionTitles) ? data.sessionTitles.map(function (item) {
         return { id: item.id, cwd: normalize(item.cwd || ''), title: item.title || t('未命名会话') };
       }) : null;
       ensureBar(); observe(); renderBar(); apply();
+      publishDiag();
     }).catch(function () {
       if (disposed || request !== mapsRequest) return;
       state.sessionTitles = null;
+      state.duplicateSet = null;
       renderIndexed([]);
       state.ready = false;
       state.mapsFailed = true;
       clearHidden();
+      publishDiag();
     });
   }
 
@@ -927,7 +960,13 @@ function createSidebarGroups(options) {
     ensureBar();
     observe();
     refreshMaps();
-    mountTimer = setInterval(function () { if (!disposed && doc.visibilityState === 'visible') { ensureBar(); observe(); } }, 1000);
+    mountTimer = setInterval(function () {
+      if (disposed) return;
+      // 宿主渲染晚于注入时，窗口可能仍处于隐藏状态：这里不按可见性跳过挂载，
+      // 否则观察器永远不会绑定，重复会话的显示过滤也就不会生效。
+      ensureBar(); observe();
+      if (doc.visibilityState === 'visible' && state.ready) schedule();
+    }, 1000);
     // 分组条会被 React 重建，事件挂在 document 上按节点判断
     doc.addEventListener('click', onDocClick, true);
     doc.addEventListener('pointerdown', onDocPointerDown, true);
@@ -936,7 +975,11 @@ function createSidebarGroups(options) {
     refreshTimer = setInterval(function () {
       if (doc.visibilityState === 'visible') refreshMaps();
     }, 30000);
-    var onVis = function () { if (doc.visibilityState === 'visible') { ensureBar(); observe(); } };
+    var onVis = function () {
+      if (doc.visibilityState !== 'visible') return;
+      ensureBar(); observe();
+      if (state.ready) schedule();
+    };
     doc.addEventListener('visibilitychange', onVis);
     return function teardownVisibility() { doc.removeEventListener('visibilitychange', onVis); };
   }

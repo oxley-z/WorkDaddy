@@ -112,6 +112,7 @@ const {
   canonicalWorkspace,
   getAutoCopyRules,
   dedupeAutoCopySessionRows,
+  lineageRedundantSessionIds,
   setAutoCopyRule,
   setAutoCopyAllSessions,
   isAutoCopySessionSelected,
@@ -2966,46 +2967,77 @@ async function reloadWorkBuddyPage(options = {}) {
 }
 
 // 带超时的 CDP 求值：切账号校验不能因为页面失焦/未绘制而无限等待。
-function cdpEvaluateWithLimit(expression, ms) {
+function cdpEvaluateWithLimit(expression, ms, options = {}) {
   if (!cdp.connected || !cdp.ws || cdp.ws.readyState !== 1) return Promise.reject(new Error('CDP 未连接'));
   return Promise.race([
-    cdpSend('Runtime.evaluate', { expression, returnByValue: true }),
+    cdpSend('Runtime.evaluate', {
+      expression,
+      returnByValue: true,
+      ...(options.awaitPromise ? { awaitPromise: true } : {}),
+    }),
     new Promise((_, reject) => setTimeout(() => reject(new Error('CDP 求值超时')), ms)),
   ]);
 }
 
-// 读取渲染进程顶部显示的账号名与客户端版本（只用于切换校验，不读取任何凭据）。
+// 读取客户端当前登录身份：优先取主进程的 auth:getAccount（唯一权威来源，
+// 能反映主进程实际持有的会话），失败再回退界面顶部账号名。
+// 只读取 uid / nickname，不接触令牌等凭据字段。
 // WorkBuddy 5.13 起把登录态常驻在主进程：仅刷新渲染进程不会重新读取登录文件，
 // 界面会继续显示旧账号（登录文件已切换但 UI 不变），必须靠重启主进程加载。
 async function readRendererAccountIdentity(ms = 5000) {
-  const expression = `(function(){try{
-    var el=document.querySelector('.user-menu-trigger-name-group')||document.querySelector('.user-menu-trigger');
-    var name=el&&el.innerText?String(el.innerText).split('\\n')[0].trim():'';
-    return JSON.stringify({name:name,version:String(window.__WORKBUDDY_VERSION__||'')});
-  }catch(e){return JSON.stringify({name:'',version:''})}})()`;
+  const expression = `(async function(){try{
+    var out={uid:'',name:'',version:String(globalThis.__WORKBUDDY_VERSION__||'')};
+    try{
+      var wb=globalThis.wb;
+      if(wb&&typeof wb.invoke==='function'){
+        var a=await wb.invoke('auth:getAccount');
+        if(a&&typeof a==='object'){out.uid=String(a.uid||'');out.name=String(a.nickname||'');}
+      }
+    }catch(_){}
+    if(!out.uid){
+      var el=document.querySelector('.user-menu-trigger-name-group')||document.querySelector('.user-menu-trigger')||
+        document.querySelector('[class*=account-name]')||document.querySelector('[class*=user-name]');
+      var n=el&&el.innerText?String(el.innerText).split('\\n')[0].trim():'';
+      if(n) out.name=n;
+    }
+    return JSON.stringify(out);
+  }catch(e){return JSON.stringify({uid:'',name:'',version:''})}})()`;
   try {
-    const result = await cdpEvaluateWithLimit(expression, ms);
+    const result = await cdpEvaluateWithLimit(expression, ms, { awaitPromise: true });
     const value = result && result.result && result.result.value;
     const parsed = JSON.parse(String(value || '{}'));
-    return { name: String(parsed.name || '').trim(), version: String(parsed.version || '') };
+    return {
+      uid: String(parsed.uid || '').trim(),
+      name: String(parsed.name || '').trim(),
+      version: String(parsed.version || '').trim(),
+    };
   } catch (error) {
-    log(`[switch] 读取界面账号失败: ${error.message}`);
-    return { name: '', version: '' };
+    log(`[switch] 读取客户端登录身份失败: ${error.message}`);
+    return { uid: '', name: '', version: '' };
   }
 }
 
 // 判断本次切换是否已被客户端真正采纳；未采纳时调用方需要重启主进程。
-async function rendererAdoptedAccount(expectedName) {
-  const identity = await readRendererAccountIdentity();
+// uid 是权威判据（昵称可重复/可改）；页面刚重载时读不到身份会短暂重试，
+// 避免把「正在加载」误判成「未采纳」而多余地重启客户端。
+async function rendererAdoptedAccount(expectedName, expectedUid, attempts = 4) {
+  const uid = String(expectedUid || '').trim();
   const expected = String(expectedName || '').trim();
-  if (!identity.name) return { adopted: false, name: '', version: identity.version, unknown: true };
-  if (!expected) return { adopted: true, name: identity.name, version: identity.version, unknown: false };
-  return {
-    adopted: identity.name === expected || identity.name.includes(expected),
-    name: identity.name,
-    version: identity.version,
-    unknown: false,
-  };
+  let last = { uid: '', name: '', version: '' };
+  for (let i = 0; i < attempts; i += 1) {
+    last = await readRendererAccountIdentity(4000);
+    if (uid && last.uid) {
+      return { adopted: last.uid === uid, uid: last.uid, name: last.name, version: last.version, unknown: false };
+    }
+    if (!uid && last.name) {
+      return {
+        adopted: !expected || last.name === expected || last.name.includes(expected),
+        uid: last.uid, name: last.name, version: last.version, unknown: false,
+      };
+    }
+    if (i < attempts - 1) await new Promise((resolve) => setTimeout(resolve, 900));
+  }
+  return { adopted: false, uid: last.uid, name: last.name, version: last.version, unknown: true };
 }
 
 // WorkBuddy 在创建 renderer 时从 URL 的 accountSnapshot 做首屏 hydrate。
@@ -6181,7 +6213,9 @@ async function copySessionRecord(src, targetUid, options = {}) {
       ? '会话超过 100 MB，同步可能较慢' : '';
     // Selection may have yielded while inspecting other legacy copies.
     // Require the chosen complete snapshot to remain the same before writing.
-    if (!branched && selection.snapshot.records && sessionSync.compareSnapshots(selection.snapshot, right).kind !== 'equal') {
+    // A repairable result is still a stable match: only a transcript conflict
+    // proves the target changed into a different branch under us.
+    if (!branched && selection.snapshot.records && sessionSync.compareSnapshots(selection.snapshot, right).kind === 'conflict') {
       throw new Error('会话记录正在变化，请稍后重试');
     }
     const comparison = sessionSync.compareSnapshots(left, right);
@@ -12415,7 +12449,7 @@ function handleApi(req, res) {
   if (req.method === 'GET' && p === '/api/sidebar-groups/maps') {
     if (PROFILE.kind !== 'workbuddy') return json(res, 400, { ok: false, error: '当前客户端不支持侧边栏分组' });
     return Promise.all([
-      sqliteQuery("SELECT id, cwd FROM sessions WHERE deleted_at IS NULL;"),
+      sqliteQuery("SELECT id, cwd, user_id, title, custom_title, last_activity_at, updated_at, created_at FROM sessions WHERE deleted_at IS NULL;"),
       sqliteQuery("SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('spaces', 'workspaces');"),
     ]).then(async ([sessions, tables]) => {
       let spaces = [];
@@ -12435,6 +12469,22 @@ function handleApi(req, res) {
           "AND cwd IS NOT NULL AND TRIM(cwd) != '' ORDER BY title COLLATE NOCASE, id;",
           [uid],
         ).catch(() => null) : [];
+      }
+      // 同一账号在同一 lineage 下的历史重复副本：只保留最近活跃的一条在侧边栏可见。
+      // 这些副本来自旧版把附属文件漂移当作内容分叉的复制逻辑，标题与工作目录完全相同，
+      // 在侧边栏里表现为“同一份工作出现两次”。这里只下发需要隐藏的 id，不删除任何数据。
+      try {
+        const uid = String((currentAccount() || {}).uid || '').trim();
+        if (uid) {
+          const rules = getAutoCopyRules(DATA_DIR, uid);
+          const own = sessions.filter((row) => String(row.user_id || '').trim() === uid);
+          // 用 allLineages：即使该会话的自动复制规则已关闭，历史副本仍属于同一 lineage。
+          result.duplicateSessionIds = lineageRedundantSessionIds(own, { [uid]: rules.allLineages });
+        } else {
+          result.duplicateSessionIds = [];
+        }
+      } catch (_) {
+        result.duplicateSessionIds = [];
       }
       return json(res, 200, result);
     }).catch(() => json(res, 500, { ok: false, error: '读取侧边栏目录失败' }));
@@ -13583,9 +13633,9 @@ function handleApi(req, res) {
             // 无 "Auth storage changed externally"）。此时刷新渲染进程只会重新
             // hydrate 旧会话，界面继续显示原账号。因此必须校验界面是否已采纳，
             // 未采纳就重启客户端，让主进程启动时 restore 新的登录文件。
-            const adoption = await rendererAdoptedAccount(acct.nickname);
+            const adoption = await rendererAdoptedAccount(acct.nickname, acct.uid);
             if (!adoption.adopted) {
-              log(`[switch] 界面账号仍为「${adoption.name || '未知'}」(客户端 ${adoption.version || '版本未知'})，重启客户端加载新登录态`);
+              log(`[switch] 客户端仍为「${adoption.name || adoption.uid || '未知'}」，重启客户端加载新登录态`);
               try {
                 // 重启后的页面加载会自行派发 pageReady，清掉兜底标记避免重复派发。
                 pendingAutomationAccountSwitch = null;
