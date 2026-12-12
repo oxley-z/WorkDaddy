@@ -2965,6 +2965,49 @@ async function reloadWorkBuddyPage(options = {}) {
   }
 }
 
+// 带超时的 CDP 求值：切账号校验不能因为页面失焦/未绘制而无限等待。
+function cdpEvaluateWithLimit(expression, ms) {
+  if (!cdp.connected || !cdp.ws || cdp.ws.readyState !== 1) return Promise.reject(new Error('CDP 未连接'));
+  return Promise.race([
+    cdpSend('Runtime.evaluate', { expression, returnByValue: true }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('CDP 求值超时')), ms)),
+  ]);
+}
+
+// 读取渲染进程顶部显示的账号名与客户端版本（只用于切换校验，不读取任何凭据）。
+// WorkBuddy 5.13 起把登录态常驻在主进程：仅刷新渲染进程不会重新读取登录文件，
+// 界面会继续显示旧账号（登录文件已切换但 UI 不变），必须靠重启主进程加载。
+async function readRendererAccountIdentity(ms = 5000) {
+  const expression = `(function(){try{
+    var el=document.querySelector('.user-menu-trigger-name-group')||document.querySelector('.user-menu-trigger');
+    var name=el&&el.innerText?String(el.innerText).split('\\n')[0].trim():'';
+    return JSON.stringify({name:name,version:String(window.__WORKBUDDY_VERSION__||'')});
+  }catch(e){return JSON.stringify({name:'',version:''})}})()`;
+  try {
+    const result = await cdpEvaluateWithLimit(expression, ms);
+    const value = result && result.result && result.result.value;
+    const parsed = JSON.parse(String(value || '{}'));
+    return { name: String(parsed.name || '').trim(), version: String(parsed.version || '') };
+  } catch (error) {
+    log(`[switch] 读取界面账号失败: ${error.message}`);
+    return { name: '', version: '' };
+  }
+}
+
+// 判断本次切换是否已被客户端真正采纳；未采纳时调用方需要重启主进程。
+async function rendererAdoptedAccount(expectedName) {
+  const identity = await readRendererAccountIdentity();
+  const expected = String(expectedName || '').trim();
+  if (!identity.name) return { adopted: false, name: '', version: identity.version, unknown: true };
+  if (!expected) return { adopted: true, name: identity.name, version: identity.version, unknown: false };
+  return {
+    adopted: identity.name === expected || identity.name.includes(expected),
+    name: identity.name,
+    version: identity.version,
+    unknown: false,
+  };
+}
+
 // WorkBuddy 在创建 renderer 时从 URL 的 accountSnapshot 做首屏 hydrate。
 // Page.reload 会保留旧 URL，因此切账号必须用切换后的实时 profile 生成新地址。
 async function readRendererAccountSnapshot(expectedUid) {
@@ -13524,6 +13567,7 @@ function handleApi(req, res) {
           }
         }
         let reloaded = false;
+        let restarted = false;
         if (body.reload) {
           try {
             pendingAutomationAccountSwitch = { account: { uid: acct.uid, nickname: acct.nickname } };
@@ -13534,15 +13578,37 @@ function handleApi(req, res) {
             await reloadWorkBuddyPage({ waitForInjection: false, account: acct });
             reloaded = true;
             log('[switch] 已通过 CDP 刷新 WorkBuddy 窗口');
+            // WorkBuddy 5.13+ 的主进程常驻登录态，且外部改写登录文件后不再稳定
+            // 触发 FileAuthenticationStorage 的文件监听对账（实测写入后客户端日志
+            // 无 "Auth storage changed externally"）。此时刷新渲染进程只会重新
+            // hydrate 旧会话，界面继续显示原账号。因此必须校验界面是否已采纳，
+            // 未采纳就重启客户端，让主进程启动时 restore 新的登录文件。
+            const adoption = await rendererAdoptedAccount(acct.nickname);
+            if (!adoption.adopted) {
+              log(`[switch] 界面账号仍为「${adoption.name || '未知'}」(客户端 ${adoption.version || '版本未知'})，重启客户端加载新登录态`);
+              try {
+                // 重启后的页面加载会自行派发 pageReady，清掉兜底标记避免重复派发。
+                pendingAutomationAccountSwitch = null;
+                await quitWorkBuddy();
+                await relaunchWorkBuddy();
+                resetClientDebugState();
+                restarted = true;
+                log('[switch] 已重启客户端，新登录态将在启动时加载');
+              } catch (e) {
+                log(`[switch] 重启客户端失败: ${e.message}`);
+              }
+            }
             // 某些 renderer 不发送 Page.loadEventFired；给正常 load 事件
             // 留出时间后再兜底派发，避免在空白页面上启动自动化任务。
-            const fallbackNavigationSerial = mainFrameNavigationSerial;
-            setTimeout(() => {
-              if (!pendingAutomationAccountSwitch) return;
-              const switchEvent = pendingAutomationAccountSwitch;
-              pendingAutomationAccountSwitch = null;
-              dispatchAutomationEvent('pageReady', { navigationSerial: fallbackNavigationSerial, source: 'account-switch-fallback', account: switchEvent.account });
+            if (!restarted) {
+              const fallbackNavigationSerial = mainFrameNavigationSerial;
+              setTimeout(() => {
+                if (!pendingAutomationAccountSwitch) return;
+                const switchEvent = pendingAutomationAccountSwitch;
+                pendingAutomationAccountSwitch = null;
+                dispatchAutomationEvent('pageReady', { navigationSerial: fallbackNavigationSerial, source: 'account-switch-fallback', account: switchEvent.account });
               }, 1500);
+            }
           } catch (e) {
             pendingAutomationAccountSwitch = null;
             log(`[switch] CDP 刷新失败: ${e.message}`);
@@ -13567,10 +13633,12 @@ function handleApi(req, res) {
           uid: acct.uid,
           nickname: acct.nickname,
           reloaded,
+          restarted,
           autoCopy: autoCopyJob ? { jobId: autoCopyJob.id, total: autoCopyJob.total, openSessionId: autoCopyJob.openSessionId || '' } : { total: 0 },
           automationSync,
           officialAutomationSync,
-          hint: reloaded ? '已切换并触发窗口刷新' : hint,
+          hint: restarted ? '已重启客户端以加载新账号，界面将在数秒内完成切换'
+            : reloaded ? '已切换并触发窗口刷新' : hint,
         });
       } catch (e) {
         return json(res, 500, { ok: false, error: e.message });
