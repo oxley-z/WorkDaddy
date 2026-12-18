@@ -59,6 +59,7 @@ function harness(t, options = {}) {
     codeBuddyFiles: null, assertSessionAccountIdentity, sanitizeSessionCopyError, ...lib,
     sessionSync, fs, path, crypto, DATA_DIR: root,
     PROFILE: { dataRoot: root, kind: 'workbuddy' },
+    SESSIONS_DB: path.join(root, 'workbuddy.db'),
     createDirtyIndex, sessionCopyRowRevision: revision,
     accountSwitchInProgress: false,
     SESSION_COPY_COLUMNS: ['id', 'cwd', 'user_id', 'title', 'custom_title', 'status', 'created_at', 'updated_at',
@@ -221,3 +222,25 @@ test('target account without the same-name project follows the new folder and de
   assert.equal(h.rows.get('b').space_id, null);
 });
 
+
+test('changing a copied task cwd moves its transcript into the new project slug folder', async t => {
+  const h = harness(t, {
+    spaces: {
+      one: [{ id: 'src-space', name: 'fund-tracker', primary_folder_path: 'D:////asus////tmp////git////fund-tracker', create_folder_path: 'C:////old////fund-tracker', updated_at: 10 }],
+      two: [
+        { id: 'tgt-fund', name: 'fund-tracker', primary_folder_path: 'D:////asus////tmp////git////fund-tracker', create_folder_path: 'D:////asus////tmp////git////fund-tracker', updated_at: 10 },
+        { id: 'tgt-main', name: 'main-16cc280c', primary_folder_path: 'C:////old////fund-tracker', create_folder_path: 'C:////old////fund-tracker', updated_at: 20 },
+      ],
+    },
+  });
+  const oldSlug = path.join(h.root, 'projects', 'c-old-fund-tracker');
+  const newSlug = path.join(h.root, 'projects', 'd-asus-tmp-git-fund-tracker');
+  fs.mkdirSync(oldSlug, { recursive: true });
+  fs.writeFileSync(path.join(oldSlug, 'b.jsonl'), 'hello');
+  fs.mkdirSync(path.join(oldSlug, 'b'), { recursive: true });
+  fs.writeFileSync(path.join(oldSlug, 'b', 'meta.txt'), 'x');
+  await h.copy();
+  assert.equal(fs.existsSync(path.join(newSlug, 'b.jsonl')), true);
+  assert.equal(fs.existsSync(path.join(newSlug, 'b', 'meta.txt')), true);
+  assert.equal(fs.existsSync(path.join(oldSlug, 'b.jsonl')), false);
+});

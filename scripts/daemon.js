@@ -6130,13 +6130,60 @@ async function resolveSessionCopyBinding(sourceRow, sourceUid, targetUid) {
   } catch (_) { return fallback; }
 }
 
+// WorkBuddy 按 sessions.cwd 推导消息文件目录 projects/<slug(cwd)>/<id>.jsonl。
+// 改了 cwd 却不搬文件，客户端就会在新目录下找不到会话正文（对话记录显示为空）。
+function projectSlugForCwd(cwd) {
+  const value = String(cwd || '').trim().replace(/[\\/]+$/, '');
+  if (!value) return '';
+  const drive = /^([A-Za-z]):/.exec(value);
+  const lowered = drive ? drive[1].toLowerCase() + value.slice(2) : value;
+  return lowered.replace(/[\\/]+/g, '-');
+}
+
+function relocateSessionProjectPayload(sessionId, oldCwd, newCwd) {
+  try {
+    const id = String(sessionId || '').trim();
+    const fromSlug = projectSlugForCwd(oldCwd);
+    const toSlug = projectSlugForCwd(newCwd);
+    if (!id || !fromSlug || !toSlug || fromSlug === toSlug) return false;
+    if (typeof SESSIONS_DB === 'undefined' || !SESSIONS_DB) return false;
+    const projects = path.join(path.dirname(SESSIONS_DB), 'projects');
+    const fromDir = path.join(projects, fromSlug);
+    const toDir = path.join(projects, toSlug);
+    if (!fs.existsSync(fromDir)) return false;
+    const names = fs.readdirSync(fromDir).filter(name => name === id || name.startsWith(id + '.'));
+    if (!names.length) return false;
+    fs.mkdirSync(toDir, { recursive: true });
+    let moved = false;
+    for (const name of names) {
+      const src = path.join(fromDir, name);
+      const dst = path.join(toDir, name);
+      if (fs.existsSync(dst)) continue; // 目标目录已有同名内容时不覆盖
+      try {
+        fs.renameSync(src, dst);
+      } catch (renameError) {
+        // 会话正在客户端打开时源文件被占用：改为复制，旧文件稍后清理
+        fs.cpSync(src, dst, { recursive: true, preserveTimestamps: true });
+        try { fs.rmSync(src, { recursive: true, force: true }); } catch (_) {}
+      }
+      moved = true;
+    }
+    if (moved) log('[sessions-copy] 已迁移会话正文目录 ' + fromSlug + ' -> ' + toSlug + ' (' + id + ')');
+    return moved;
+  } catch (error) {
+    log('[sessions-copy] 迁移会话正文目录失败 ' + sessionId + ': ' + (error && error.message || error));
+    return false;
+  }
+}
+
 async function alignSessionCopyTarget(targetRow, targetUid, binding) {
   if (!targetRow || !targetRow.id || !binding) return false;
   const wantCwd = String(binding.cwd || '').trim();
   const wantSpaceId = String(binding.spaceId || '').trim();
   if (!wantCwd && !wantSpaceId) return false;
   try {
-    const cwdDiffers = !!wantCwd && String(targetRow.cwd || '').trim() !== wantCwd;
+    const oldCwd = String(targetRow.cwd || '').trim();
+    const cwdDiffers = !!wantCwd && oldCwd !== wantCwd;
     const wantDetach = binding.detachSpace === true && cwdDiffers;
     let currentSpaceId = targetRow.space_id !== undefined ? String(targetRow.space_id || '').trim() : null;
     if (!wantDetach && currentSpaceId === null && wantSpaceId) currentSpaceId = await readSessionSpaceId(targetRow.id, targetUid);
@@ -6155,11 +6202,16 @@ async function alignSessionCopyTarget(targetRow, targetUid, binding) {
       if (!(spaceDiffers || wantDetach) || !/no such column/i.test(String(error && error.message || ''))) throw error;
       if (!cwdDiffers) return false;
       result = await sqliteRun('UPDATE sessions SET cwd = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL;', [wantCwd, String(targetRow.id), String(targetUid)]);
+      if (result && result.changes === 0) return false;
+      relocateSessionProjectPayload(targetRow.id, oldCwd, wantCwd);
       targetRow.cwd = wantCwd;
       return true;
     }
     if (result && result.changes === 0) return false;
-    if (cwdDiffers) targetRow.cwd = wantCwd;
+    if (cwdDiffers) {
+      relocateSessionProjectPayload(targetRow.id, oldCwd, wantCwd);
+      targetRow.cwd = wantCwd;
+    }
     if (wantDetach) { if (targetRow.space_id !== undefined) targetRow.space_id = null; }
     else if (spaceDiffers && targetRow.space_id !== undefined) targetRow.space_id = wantSpaceId;
     return true;
