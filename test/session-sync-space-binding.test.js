@@ -244,3 +244,52 @@ test('changing a copied task cwd moves its transcript into the new project slug 
   assert.equal(fs.existsSync(path.join(newSlug, 'b', 'meta.txt')), true);
   assert.equal(fs.existsSync(path.join(oldSlug, 'b.jsonl')), false);
 });
+
+test('identical copies stored under different project folders are not treated as a content fork', async t => {
+  const h = harness(t, {
+    spaces: {
+      one: [{ id: 'src-space', name: 'fund-tracker', primary_folder_path: 'D://new//fund-tracker', create_folder_path: 'D://new//fund-tracker', updated_at: 10 }],
+      two: [{ id: 'tgt-fund', name: 'fund-tracker', primary_folder_path: 'C://old//fund-tracker', create_folder_path: 'C://old//fund-tracker', updated_at: 10 }],
+    },
+  });
+  h.rows.get('a').cwd = 'D://new//fund-tracker';
+  fs.rmSync(path.join(h.root, 'projects'), { recursive: true, force: true });
+  const writeAt = (slug, id) => {
+    const dir = path.join(h.root, 'projects', slug);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, id + '.jsonl'), base.map(x => JSON.stringify(x)).join('\n') + '\n');
+  };
+  writeAt('d-new-fund-tracker', 'a');
+  writeAt('c-old-fund-tracker', 'b');
+  // Force the snapshot comparison path instead of the revision fast path.
+  lib.setAutoCopyMapping(h.root, h.lineage, 'two', {
+    targetId: 'b', fingerprintVersion: 2,
+    sourceRevision: revision(h.rows.get('a')), targetRevision: revision(h.rows.get('b')),
+  });
+  const result = await h.copy();
+  assert.equal(result.targetId, 'b', 'must reuse the existing target copy');
+  assert.equal(h.rows.size, 2, 'must not allocate a branch copy for identical content');
+  assert.equal(fs.existsSync(path.join(h.root, 'projects', 'c-old-fund-tracker', 'b.jsonl')), true);
+});
+
+test('a new copy writes its transcript into the target account project folder', async t => {
+  const h = harness(t, {
+    withoutTarget: true,
+    spaces: {
+      one: [{ id: 'src-space', name: 'fund-tracker', primary_folder_path: 'D://asus//tmp//git//fund-tracker', create_folder_path: 'D://asus//tmp//git//fund-tracker', updated_at: 10 }],
+      two: [{ id: 'tgt-fund', name: 'fund-tracker', primary_folder_path: 'C://Users//asus//old//fund-tracker', create_folder_path: 'C://Users//asus//old//fund-tracker', updated_at: 10 }],
+    },
+  });
+  h.rows.get('a').cwd = 'D://asus//tmp//git//fund-tracker';
+  fs.rmSync(path.join(h.root, 'projects'), { recursive: true, force: true });
+  const sourceDir = path.join(h.root, 'projects', 'd-asus-tmp-git-fund-tracker');
+  fs.mkdirSync(sourceDir, { recursive: true });
+  fs.writeFileSync(path.join(sourceDir, 'a.jsonl'), base.map(x => JSON.stringify(x)).join('\n') + '\n');
+  const result = await h.copy();
+  assert.equal(result.status, 'copied');
+  const copied = h.rows.get(result.targetId);
+  assert.equal(copied.cwd, 'C://Users//asus//old//fund-tracker');
+  const targetFile = path.join(h.root, 'projects', 'c-Users-asus-old-fund-tracker', result.targetId + '.jsonl');
+  assert.equal(fs.existsSync(targetFile), true, 'transcript must follow the target cwd folder');
+  assert.equal(fs.existsSync(path.join(sourceDir, result.targetId + '.jsonl')), false);
+});

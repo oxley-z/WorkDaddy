@@ -598,6 +598,41 @@ async function readSessionQuickFingerprintAsync(root, id) {
   return digest(JSON.stringify(markers));
 }
 
+// WorkBuddy stores a session's transcript under projects/<slug(cwd)>/. When the
+// same logical project is re-pointed to another folder in one account, copies
+// of the same conversation can live under different project slugs. The slug is
+// only a storage location; conversation identity and supporting-file comparison
+// must ignore it, otherwise an identical copy is misread as a content fork.
+function projectNeutralKey(key) {
+  return /^projects\/[^/]+\//.test(key) ? key.replace(/^projects\/[^/]+\//, 'projects/__project__/') : key;
+}
+
+function transcriptProjectSlug(transcriptKey) {
+  const match = /^projects\/([^/]+)\/__session__\.jsonl$/.exec(String(transcriptKey || ''));
+  return match ? match[1] : '';
+}
+
+// Re-key a snapshot's project files onto another account's project folder so
+// the snapshot can be compared with and applied to a target stored under a
+// different slug. Source paths and bytes stay untouched; only logical keys move.
+function rebaseSnapshotProject(snapshot, slug) {
+  const targetSlug = String(slug || '').trim();
+  if (!snapshot || !targetSlug) return snapshot;
+  const sourceSlug = transcriptProjectSlug(snapshot.transcriptKey);
+  if (!sourceSlug || sourceSlug === targetSlug) return snapshot;
+  const prefix = 'projects/' + sourceSlug + '/';
+  const nextPrefix = 'projects/' + targetSlug + '/';
+  const files = new Map();
+  for (const [key, file] of snapshot.files) {
+    files.set(key.startsWith(prefix) ? nextPrefix + key.slice(prefix.length) : key, file);
+  }
+  return Object.assign({}, snapshot, {
+    files,
+    transcriptKey: nextPrefix + '__session__.jsonl',
+    sourceProjectSlug: sourceSlug,
+  });
+}
+
 function compareSnapshots(left, right) {
   const a = left.records, b = right.records;
   if (!a && !b) throw Error('双方会话消息文件均缺失，未同步');
@@ -605,12 +640,14 @@ function compareSnapshots(left, right) {
     const missing = a ? right : left, complete = a ? left : right;
     // A missing journal is repairable only when surviving supporting files
     // agree. Unknown/different surviving content is never discarded.
+    const completeFiles = new Map();
+    for (const [key, file] of complete.files) completeFiles.set(projectNeutralKey(key), file);
     for (const [key, file] of missing.files) {
-      if (!complete.files.has(key) || complete.files.get(key).semantic !== file.semantic) throw Error('会话消息缺失且附属文件不一致，未覆盖');
+      const other = completeFiles.get(projectNeutralKey(key));
+      if (!other || other.semantic !== file.semantic) throw Error('会话消息缺失且附属文件不一致，未覆盖');
     }
     return { kind: a ? 'left-extends' : 'right-extends' };
   }
-  if (left.transcriptKey !== right.transcriptKey) return { kind: 'conflict' };
   for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return { kind: 'conflict' };
   if (a.length !== b.length) return { kind: a.length > b.length ? 'left-extends' : 'right-extends' };
   // Above this point the two transcripts are the same conversation in the same
@@ -621,17 +658,22 @@ function compareSnapshots(left, right) {
   // as repairable; repair only copies files the other side is missing, so
   // neither index is discarded. Every other supporting file is a work product,
   // where differing bytes still mean a real divergence.
+  const leftFiles = new Map();
+  for (const [key, file] of left.files) leftFiles.set(projectNeutralKey(key), file);
+  const rightFiles = new Map();
+  for (const [key, file] of right.files) rightFiles.set(projectNeutralKey(key), file);
   let indexDrift = false;
   let workProductDrift = false;
-  for (const [key, file] of left.files) {
-    if (!right.files.has(key)) continue;
-    if (right.files.get(key).semantic === file.semantic) continue;
+  for (const [key, file] of leftFiles) {
+    const other = rightFiles.get(key);
+    if (!other) continue;
+    if (other.semantic === file.semantic) continue;
     if (/^artifact-index\//.test(key)) indexDrift = true;
     else workProductDrift = true;
   }
   if (workProductDrift) return { kind: 'conflict' };
-  const missingRight = [...left.files.keys()].some(key => !right.files.has(key));
-  const missingLeft = [...right.files.keys()].some(key => !left.files.has(key));
+  const missingRight = [...leftFiles.keys()].some(key => !rightFiles.has(key));
+  const missingLeft = [...rightFiles.keys()].some(key => !leftFiles.has(key));
   if (missingRight || missingLeft || indexDrift) {
     return { kind: 'repair', missingRight, missingLeft, sidecarDrift: indexDrift };
   }
@@ -1119,4 +1161,5 @@ async function repairRuntimeIdentity(snapshot, options) {
 module.exports = {
   readSessionSizes, readSnapshot, readSnapshotAsync, readSessionFingerprintAsync, readSessionQuickFingerprintAsync, compareSnapshots, selectTargetSnapshot,
   applySnapshot, applySnapshotAsync, repairRuntimeIdentity, pruneSyncBackups, inspectSyncBackups,
+  transcriptProjectSlug, rebaseSnapshotProject, projectNeutralKey,
 };

@@ -6430,6 +6430,22 @@ async function copySessionRecord(src, targetUid, options = {}) {
       return { status: titleChanged || runtimeRepairBytes || spaceAligned ? 'copied' : 'skipped', sourceId: src.id, targetId, branched: false, failedFiles: 0, warning, spaceAligned, sourceBytes: left.totalBytes, totalBytes: left.totalBytes, copiedBytes: runtimeRepairBytes };
     }
     let right = await sessionSync.readSnapshotAsync(PROFILE.dataRoot, targetId, aliases, syncCache);
+    // 源账号与目标账号可能把同一项目指向不同目录，正文因此落在不同的项目文件夹。
+    // 写入目标副本前把源快照映射到目标项目文件夹：已有副本跟随其当前目录，
+    // 新副本跟随目标会话即将绑定的 cwd，避免正文写进源目录而目标会话读不到。
+    const targetProjectSlug = sessionSync.transcriptProjectSlug(right.transcriptKey)
+      || (!existing ? projectSlugForCwd(binding.cwd || sourceRow.cwd) : '');
+    const rebaseToTargetProject = snapshot => {
+      if (!targetProjectSlug) return snapshot;
+      const rebased = sessionSync.rebaseSnapshotProject(snapshot, targetProjectSlug);
+      if (rebased === snapshot) return snapshot;
+      return Object.assign({}, rebased, {
+        reread: async () => sessionSync.rebaseSnapshotProject(
+          await sessionSync.readSnapshotAsync(PROFILE.dataRoot, snapshot.id, snapshot.aliases, syncCache),
+          targetProjectSlug),
+      });
+    };
+    left = rebaseToTargetProject(left);
     // Size is advisory only; both manual and automatic sync keep all files.
     const warning = Math.max(left.totalBytes, right.totalBytes) > 100 * 1024 * 1024
       ? '会话超过 100 MB，同步可能较慢' : '';
@@ -6510,7 +6526,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
       if (comparison.missingRight) await update(left, right, sourceRow, existing, true);
       if (comparison.missingLeft) {
         // Re-read after the first repair, so race detection uses current bytes.
-        left = await sessionSync.readSnapshotAsync(PROFILE.dataRoot, sourceRow.id, aliases, syncCache);
+        left = rebaseToTargetProject(await sessionSync.readSnapshotAsync(PROFILE.dataRoot, sourceRow.id, aliases, syncCache));
         right = await sessionSync.readSnapshotAsync(PROFILE.dataRoot, targetId, aliases, syncCache);
         await update(right, left, existing, sourceRow, true);
       }
