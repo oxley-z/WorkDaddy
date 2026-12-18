@@ -5436,7 +5436,7 @@ function sqlPlaceholders(values) {
   return values.map(() => '?').join(',');
 }
 
-async function insertCopiedSession(src, targetUid, newId) {
+async function insertCopiedSession(src, targetUid, newId, binding) {
   let rollbackNativeIndex = null;
   if (codeBuddyFiles) {
     codeBuddyFiles.register({...src,id:newId,user_id:targetUid});
@@ -5444,9 +5444,12 @@ async function insertCopiedSession(src, targetUid, newId) {
   }
   const updatedAt = Date.now();
   const lastActivityAt = Number(src.last_activity_at || src.updated_at || updatedAt);
+  const boundCwd = binding && typeof binding.cwd === 'string' ? binding.cwd.trim() : '';
+  const boundSpaceId = binding && binding.spaceId ? String(binding.spaceId).trim() : '';
+  const columns = SESSION_COPY_COLUMNS.slice();
   const vals = [
     newId,
-    src.cwd || '',
+    boundCwd || src.cwd || '',
     targetUid,
     src.title || '',
     src.custom_title || '',
@@ -5467,11 +5470,27 @@ async function insertCopiedSession(src, targetUid, newId) {
     src.use_sandbox_cli === null || src.use_sandbox_cli === undefined || src.use_sandbox_cli === '' ? null : Number(src.use_sandbox_cli),
     src.project_id || null,
   ];
-  try {
-  await sqliteRun(
-    'INSERT INTO sessions (' + SESSION_COPY_COLUMNS.join(',') + ') VALUES (' + sqlPlaceholders(vals) + ');',
+  let insertedSpaceId = '';
+  if (boundSpaceId) {
+    columns.push('space_id');
+    vals.push(boundSpaceId);
+    insertedSpaceId = boundSpaceId;
+  }
+  const runInsert = () => sqliteRun(
+    'INSERT INTO sessions (' + columns.join(',') + ') VALUES (' + sqlPlaceholders(vals) + ');',
     vals
   );
+  try {
+    try {
+      await runInsert();
+    } catch (error) {
+      if (!insertedSpaceId || !/no such column/i.test(String(error && error.message || ''))) throw error;
+      // Older clients without the spaces migration do not have space_id.
+      const index = columns.lastIndexOf('space_id');
+      if (index >= 0) { columns.splice(index, 1); vals.splice(index, 1); }
+      insertedSpaceId = '';
+      await runInsert();
+    }
   } catch(error) {
     if(rollbackNativeIndex) await rollbackNativeIndex();
     throw error;
@@ -5480,6 +5499,8 @@ async function insertCopiedSession(src, targetUid, newId) {
   // source revision here would make every later switch look dirty.
   return Object.assign({}, src, {
     id: newId, user_id: targetUid, updated_at: updatedAt, last_activity_at: lastActivityAt,
+    ...(boundCwd ? { cwd: boundCwd } : {}),
+    ...(insertedSpaceId ? { space_id: insertedSpaceId } : {}),
   });
 }
 
@@ -5999,6 +6020,152 @@ function mappingTargetLifecycleRevisionMatches(mapping, targetRow) {
   return false;
 }
 
+// —— 跨账号复制时的项目（WorkBuddy spaces）绑定 ——
+// WorkBuddy 5.13+ 把任务归属到项目（spaces），项目目录来自 primary_folder_path /
+// space_folders / create_folder_path。历史复制只写入源会话的 cwd 且不带 space_id，
+// 目标账号会按旧 cwd 自动生成项目；用户在源账号重新指定项目目录后，已同步的任务
+// 在目标账号仍停在旧目录。这里按项目名称（其次目录）映射到目标账号自己的项目，
+// 并让复制/同步写入目标项目的有效目录与 space_id。
+let sessionSpaceBindingCache = new Map();
+const SESSION_SPACE_CACHE_TTL_MS = 3000;
+
+function canonicalSpacePath(value) {
+  return String(value || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+async function readAccountSpaces(uid) {
+  const key = String(uid || '').trim();
+  if (!key) return [];
+  const now = Date.now();
+  const cached = sessionSpaceBindingCache.get(key);
+  if (cached && now - cached.at < SESSION_SPACE_CACHE_TTL_MS) return cached.spaces;
+  let spaces = [];
+  try {
+    const rows = await sqliteQuery(
+      "SELECT id, name, primary_folder_path, create_folder_path, updated_at FROM spaces WHERE user_id = ? AND (deleted_at IS NULL OR deleted_at < 0) AND (status IS NULL OR status = 'active') ORDER BY updated_at DESC;",
+      [key]
+    );
+    let folders = [];
+    try {
+      folders = await sqliteQuery("SELECT space_id, path, sort_order FROM space_folders ORDER BY space_id, sort_order;");
+    } catch (_) { folders = []; }
+    const folderBySpace = new Map();
+    for (const row of Array.isArray(folders) ? folders : []) {
+      if (!row || !row.space_id || !row.path) continue;
+      const id = String(row.space_id);
+      if (!folderBySpace.has(id)) folderBySpace.set(id, []);
+      folderBySpace.get(id).push(String(row.path));
+    }
+    spaces = (Array.isArray(rows) ? rows : [])
+      .filter(row => row && typeof row.name === 'string' && row.name.trim() &&
+        (row.id || row.primary_folder_path || row.create_folder_path))
+      .map(row => {
+        const id = String(row.id || '');
+        const primary = String(row.primary_folder_path || '').trim();
+        const firstFolder = id && folderBySpace.has(id) ? folderBySpace.get(id)[0] : '';
+        const created = String(row.create_folder_path || '').trim();
+        return {
+          id,
+          name: row.name.trim(),
+          path: primary || firstFolder || created || '',
+          updatedAt: Number(row.updated_at || 0),
+        };
+      })
+      .filter(space => space.id && space.path);
+  } catch (_) { spaces = []; }
+  sessionSpaceBindingCache.set(key, { at: now, spaces });
+  return spaces;
+}
+
+async function readSessionSpaceId(sessionId, uid) {
+  try {
+    const rows = await sqliteQuery('SELECT id, space_id FROM sessions WHERE id = ? AND user_id = ? AND deleted_at IS NULL LIMIT 1;', [String(sessionId), String(uid)]);
+    const row = Array.isArray(rows) ? rows[0] : null;
+    return row && row.space_id != null ? String(row.space_id).trim() : '';
+  } catch (_) { return ''; }
+}
+
+function pickTargetSpaceForCopy(targetSpaces, sourceSpace, sourcePath, sourceCwd) {
+  if (!Array.isArray(targetSpaces) || !targetSpaces.length) return null;
+  const samePath = (space, value) => {
+    const left = canonicalSpacePath(space && space.path);
+    return !!left && left === canonicalSpacePath(value);
+  };
+  if (sourceSpace) {
+    const wantedName = String(sourceSpace.name || '').trim().toLowerCase();
+    const named = targetSpaces.filter(space => String(space.name || '').trim().toLowerCase() === wantedName);
+    if (named.length) {
+      return named.find(space => samePath(space, sourcePath)) ||
+        named.find(space => samePath(space, sourceCwd)) ||
+        named.slice().sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0))[0];
+    }
+    const bySourcePath = targetSpaces.find(space => samePath(space, sourcePath));
+    if (bySourcePath) return bySourcePath;
+  }
+  // sourcePath 未重新指定时等于源会话 cwd；已重新指定时只按新目录匹配，
+  // 不能退回旧 cwd，否则会把任务继续绑在目标账号的旧目录项目上。
+  return targetSpaces.find(space => samePath(space, sourcePath)) || null;
+}
+
+async function resolveSessionCopyBinding(sourceRow, sourceUid, targetUid) {
+  const fallbackCwd = String(sourceRow && sourceRow.cwd || '').trim();
+  const fallback = { cwd: fallbackCwd, spaceId: null };
+  if (typeof PROFILE === 'undefined' || !PROFILE || PROFILE.kind !== 'workbuddy') return fallback;
+  try {
+    const [sourceSpaces, targetSpaces] = await Promise.all([readAccountSpaces(sourceUid), readAccountSpaces(targetUid)]);
+    if (!sourceSpaces.length && !targetSpaces.length) return fallback;
+    let sourceSpaceId = sourceRow && sourceRow.space_id !== undefined ? String(sourceRow.space_id || '').trim() : '';
+    if (sourceRow && sourceRow.space_id === undefined) sourceSpaceId = await readSessionSpaceId(sourceRow.id, sourceUid);
+    const sourceSpace = sourceSpaceId && sourceSpaceId !== '-1'
+      ? sourceSpaces.find(space => space.id === sourceSpaceId) : null;
+    const sourcePath = sourceSpace ? (sourceSpace.path || fallbackCwd) : fallbackCwd;
+    const targetSpace = pickTargetSpaceForCopy(targetSpaces, sourceSpace, sourcePath, fallbackCwd);
+    if (targetSpace) return { cwd: targetSpace.path || sourcePath || fallbackCwd, spaceId: targetSpace.id };
+    if (sourceSpace && sourcePath && canonicalSpacePath(sourcePath) !== canonicalSpacePath(fallbackCwd)) {
+      // 目标账号还没有同名项目：先跟随源项目的新目录，并解除旧项目绑定，
+      // 让目标账号的 WorkBuddy 按新目录重新归属项目。
+      return { cwd: sourcePath, spaceId: null, detachSpace: true };
+    }
+    return fallback;
+  } catch (_) { return fallback; }
+}
+
+async function alignSessionCopyTarget(targetRow, targetUid, binding) {
+  if (!targetRow || !targetRow.id || !binding) return false;
+  const wantCwd = String(binding.cwd || '').trim();
+  const wantSpaceId = String(binding.spaceId || '').trim();
+  if (!wantCwd && !wantSpaceId) return false;
+  try {
+    const cwdDiffers = !!wantCwd && String(targetRow.cwd || '').trim() !== wantCwd;
+    const wantDetach = binding.detachSpace === true && cwdDiffers;
+    let currentSpaceId = targetRow.space_id !== undefined ? String(targetRow.space_id || '').trim() : null;
+    if (!wantDetach && currentSpaceId === null && wantSpaceId) currentSpaceId = await readSessionSpaceId(targetRow.id, targetUid);
+    const spaceDiffers = !wantDetach && !!wantSpaceId && currentSpaceId !== null && currentSpaceId !== wantSpaceId;
+    if (!cwdDiffers && !spaceDiffers) return false;
+    const sets = [];
+    const vals = [];
+    if (cwdDiffers) { sets.push('cwd = ?'); vals.push(wantCwd); }
+    if (wantDetach) { sets.push('space_id = ?'); vals.push(null); }
+    else if (spaceDiffers) { sets.push('space_id = ?'); vals.push(wantSpaceId); }
+    vals.push(String(targetRow.id), String(targetUid));
+    let result;
+    try {
+      result = await sqliteRun('UPDATE sessions SET ' + sets.join(', ') + ' WHERE id = ? AND user_id = ? AND deleted_at IS NULL;', vals);
+    } catch (error) {
+      if (!(spaceDiffers || wantDetach) || !/no such column/i.test(String(error && error.message || ''))) throw error;
+      if (!cwdDiffers) return false;
+      result = await sqliteRun('UPDATE sessions SET cwd = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL;', [wantCwd, String(targetRow.id), String(targetUid)]);
+      targetRow.cwd = wantCwd;
+      return true;
+    }
+    if (result && result.changes === 0) return false;
+    if (cwdDiffers) targetRow.cwd = wantCwd;
+    if (wantDetach) { if (targetRow.space_id !== undefined) targetRow.space_id = null; }
+    else if (spaceDiffers && targetRow.space_id !== undefined) targetRow.space_id = wantSpaceId;
+    return true;
+  } catch (_) { return false; }
+}
+
 async function copySessionRecord(src, targetUid, options = {}) {
   if (accountSwitchInProgress && !options.auto) throw new Error('账号正在切换，请稍后同步');
   const sourceUid = String(options.sourceUid || src.user_id || '').trim();
@@ -6024,6 +6191,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
     ))[0];
     const sourceRow = await readRow(src.id, sourceUid);
     if (!sourceRow) throw new Error('源会话已变化，请重试');
+    const binding = await resolveSessionCopyBinding(sourceRow, sourceUid, targetUid);
     const sourceContextWindow = await readSessionContextWindow(sourceRow.id);
     const dirtyIndex = typeof getSessionDirtyIndex === 'function' ? getSessionDirtyIndex() : null;
     const dirtyMarker = options.auto && dirtyIndex ? dirtyIndex.get(sourceUid, sourceRow.id) : null;
@@ -6066,11 +6234,11 @@ async function copySessionRecord(src, targetUid, options = {}) {
     // Restrict the recovery probe to the same workspace/title so unrelated
     // sessions are never merged by a fuzzy match; the snapshot comparison
     // below remains the final proof of identity.
-    if (!candidates.length && (!mapping || !mapping.targetId) && sourceRow.cwd) {
+    if (!candidates.length && (!mapping || !mapping.targetId) && (binding.cwd || sourceRow.cwd)) {
       try {
         const fallbackRows = await sqliteQuery(
           'SELECT ' + SESSION_COPY_COLUMNS.join(',') + ' FROM sessions WHERE deleted_at IS NULL AND COALESCE(is_background_automation, 0) = 0 AND user_id = ? AND cwd = ? AND title = ? AND custom_title = ?;',
-          [targetUid, sourceRow.cwd, sourceRow.title || '', sourceRow.custom_title || '']
+          [targetUid, binding.cwd || sourceRow.cwd, sourceRow.title || '', sourceRow.custom_title || '']
         );
         for (const row of fallbackRows || []) {
           if (row && String(row.id || '') !== String(sourceRow.id || '')) candidates.push(row);
@@ -6099,6 +6267,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
         sessionTitlePair(sourceRow) === sessionTitlePair(existingMappingTarget) &&
         mappingSourceRevisionMatches(mapping, sourceUid, sourceRow) &&
         mappingTargetRevisionMatches(mapping, existingMappingTarget)) {
+      const spaceAligned = await alignSessionCopyTarget(existingMappingTarget, targetUid, binding);
       if (!titleBaselineEntry(mapping, sourceRow, existingMappingTarget)) {
         await withAutoCopyMetaWrite(() => setAutoCopyMapping(DATA_DIR, lineageId, targetUid, {
           ...mapping, ...mappingWithTitleBaseline(mapping, reverseMapping, sourceRow, existingMappingTarget),
@@ -6110,8 +6279,8 @@ async function copySessionRecord(src, targetUid, options = {}) {
         ? '会话超过 100 MB，同步可能较慢' : '';
       finishAutoDirty(existingMappingTarget.id);
       return {
-        status: 'skipped', sourceId: sourceRow.id, targetId: existingMappingTarget.id,
-        branched: false, failedFiles: 0, warning,
+        status: spaceAligned ? 'copied' : 'skipped', sourceId: sourceRow.id, targetId: existingMappingTarget.id,
+        branched: false, failedFiles: 0, warning, spaceAligned,
         sourceBytes: Number.isFinite(sourceBytes) ? sourceBytes : 0,
         totalBytes: Number.isFinite(totalBytes) ? totalBytes : (Number.isFinite(sourceBytes) ? sourceBytes : 0),
         copiedBytes: 0,
@@ -6192,6 +6361,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
         Object.assign(to, { title: from.title || '', custom_title: from.custom_title || '', updated_at: updatedAt });
         titleChanged = true;
       }
+      const spaceAligned = existing ? await alignSessionCopyTarget(existing, targetUid, binding) : false;
       await withAutoCopyMetaWrite(() => {
         if (!getAutoCopySessionMembers(DATA_DIR, lineageId, targetUid).includes(targetId)) addAutoCopySessionMember(DATA_DIR, lineageId, targetUid, targetId);
         setAutoCopyMapping(DATA_DIR, lineageId, targetUid, {
@@ -6205,7 +6375,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
       });
       const warning = left.totalBytes > 100 * 1024 * 1024 ? '会话超过 100 MB，同步可能较慢' : '';
       finishAutoDirty(targetId, titleChanged || runtimeRepairBytes > 0);
-      return { status: titleChanged || runtimeRepairBytes ? 'copied' : 'skipped', sourceId: src.id, targetId, branched: false, failedFiles: 0, warning, sourceBytes: left.totalBytes, totalBytes: left.totalBytes, copiedBytes: runtimeRepairBytes };
+      return { status: titleChanged || runtimeRepairBytes || spaceAligned ? 'copied' : 'skipped', sourceId: src.id, targetId, branched: false, failedFiles: 0, warning, spaceAligned, sourceBytes: left.totalBytes, totalBytes: left.totalBytes, copiedBytes: runtimeRepairBytes };
     }
     let right = await sessionSync.readSnapshotAsync(PROFILE.dataRoot, targetId, aliases, syncCache);
     // Size is advisory only; both manual and automatic sync keep all files.
@@ -6237,11 +6407,12 @@ async function copySessionRecord(src, targetUid, options = {}) {
       const commit = async (verifyPublished) => {
         await verifyRows();
         await verifyPublished();
+        const applyBinding = !toRow || String(toRow.user_id || '') === String(targetUid);
         if (!toRow) {
           // Reserve provenance before the row becomes visible, so a crash
           // after insertion cannot create an untracked duplicate on retry.
           await withAutoCopyMetaWrite(() => addAutoCopySessionMember(DATA_DIR, lineageId, targetUid, targetId, { branchCopy: branched }));
-          persistedTargetRow = await insertCopiedSession(fromRow, targetUid, targetId);
+          persistedTargetRow = await insertCopiedSession(fromRow, targetUid, targetId, applyBinding ? binding : undefined);
           await writeSessionContextWindow(targetId, sourceContextWindow);
           await copySessionUsage(fromRow.id, targetId);
         }
@@ -6255,10 +6426,20 @@ async function copySessionRecord(src, targetUid, options = {}) {
           );
           await writeSessionContextWindow(toRow.id, sourceContextWindow);
           await copySessionUsage(fromRow.id, toRow.id);
+          if (applyBinding) await alignSessionCopyTarget(toRow, targetUid, binding);
           persistedTargetRow = Object.assign({}, toRow, {
             title: fromRow.title || '', custom_title: fromRow.custom_title || '', status: fromRow.status || 'Pending',
             updated_at: updatedAt, last_activity_at: lastActivityAt,
           });
+        }
+        else if (applyBinding) {
+          await alignSessionCopyTarget(toRow, targetUid, binding);
+        }
+        // 同一账号下可能残留同一会话的多个历史副本（duplicates），一并纠正到目标项目目录
+        for (const other of candidates) {
+          if (other && (!toRow || other.id !== toRow.id) && String(other.user_id || '') === String(targetUid)) {
+            await alignSessionCopyTarget(other, targetUid, binding);
+          }
         }
       };
       const applied = await sessionSync.applySnapshotAsync(from, to, {
